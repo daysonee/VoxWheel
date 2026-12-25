@@ -1,0 +1,10 @@
+/target/
+*.exe
+*.log
+*.bgra
+/network.txt
+/server.txt
+/private/
+.env*
+/check.txt
+/smoke.txt
