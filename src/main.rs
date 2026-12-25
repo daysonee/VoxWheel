@@ -459,7 +459,24 @@ unsafe fn run() {
     let mut fade = -1.;
     let mut dirty = false;
     let mut muted = false;
-    let mut rows: Vec<(f64, String)> = vec![];
+    let mut rows: Vec<(f64, String, String)> = vec![];
+    let hwnd = h as usize;
+    let network = if smoke {
+        None
+    } else {
+        fs::read_to_string("network.txt").ok().and_then(|cfg| {
+            voxwheel::start(cfg, nick.clone(), move || {
+                PostMessageW(hwnd as HWND, WM_APP + 2, 0, 0);
+            })
+        })
+    };
+    let mut status = if network.is_some() {
+        "Подключение…"
+    } else {
+        "Локальный режим"
+    }
+    .to_owned();
+    let mut who = nick.clone();
     let mut fg = null_mut();
     let mut pending = Some(format!(
         "F{key} — колесо   ·   дважды — смех   ·   Esc — отмена"
@@ -475,10 +492,28 @@ unsafe fn run() {
             .unwrap();
             break;
         }
-        if msg.message == WM_APP {
+        if msg.message == WM_APP + 2 {
+            if let Some(net) = &network {
+                while let std::result::Result::Ok(event) = net.rx.try_recv() {
+                    match event {
+                        voxwheel::Event::Status(t, me) => {
+                            who = me.unwrap_or_else(|| nick.clone());
+                            status = t.clone();
+                            rows.push((now, "VoxWheel".into(), t))
+                        }
+                        voxwheel::Event::Reaction(n, i) => {
+                            rows.push((now, n, play(&names, i, muted)))
+                        }
+                    }
+                    dirty = true;
+                }
+                SetTimer(h, 1, 15, None);
+            }
+        } else if msg.message == WM_APP {
             let menu = CreatePopupMenu();
             for (id, text) in [
-                (1, format!("VoxWheel   •   F{key}")),
+                (1, format!("VoxWheel 0.2   •   F{key}")),
+                (6, status.clone()),
                 (
                     2,
                     if muted {
@@ -494,7 +529,11 @@ unsafe fn run() {
             ] {
                 AppendMenuW(
                     menu,
-                    if id == 1 { MF_GRAYED } else { MF_STRING },
+                    if id == 1 || id == 6 {
+                        MF_GRAYED
+                    } else {
+                        MF_STRING
+                    },
                     id,
                     wide(&text).as_ptr(),
                 );
@@ -579,22 +618,10 @@ unsafe fn run() {
                 fade = now;
                 let send = release(&mut last, now, now - start, used, cancel, sel);
                 if let Some(i) = send {
-                    let path = wide(&format!("sounds/{}.wav", i + 1));
-                    let ok = muted
-                        || PlaySoundW(
-                            path.as_ptr(),
-                            null_mut(),
-                            SND_FILENAME | SND_ASYNC | SND_NODEFAULT,
-                        ) != 0;
-                    let text = if i == 0 && names[i] == "Смех" {
-                        "Ха-ха-ха-ха!"
-                    } else {
-                        &names[i]
-                    };
-                    rows.push((
-                        now,
-                        format!("{}  {}", if ok { "»" } else { "[нет звука]" }, text),
-                    ));
+                    if let Some(net) = &network {
+                        let _ = net.tx.try_send((Instant::now(), i));
+                    }
+                    rows.push((now, who.clone(), play(&names, i, muted)));
                     dirty = true;
                 }
             } else if before != sel
@@ -624,26 +651,21 @@ unsafe fn run() {
             }
         }
         if let Some(t) = pending.take() {
-            rows.push((now, t));
+            rows.push((now, "VoxWheel".into(), t));
             dirty = true
         }
-        if rows.len() > 6 {
+        while rows.len() > 6 {
             rows.remove(0);
         }
         let n = rows.len();
-        rows.retain(|(t, _)| now - t < 5.);
-        if dirty || n != rows.len() || rows.iter().any(|(t, _)| now - t > 4.65) {
+        rows.retain(|(t, ..)| now - t < 5.);
+        if dirty || n != rows.len() || rows.iter().any(|(t, ..)| now - t > 4.65) {
             dirty = false;
             GdipGraphicsClear(chat.g, 0);
-            for (i, (t, text)) in rows.iter().rev().enumerate() {
+            for (i, (t, name, text)) in rows.iter().rev().enumerate() {
                 let y = (170. - i as f32 * 32.) * s;
                 let alpha = (((5. - now + t) / 0.35).min(1.) * 255.) as u32;
-                let name = if text.starts_with('F') {
-                    "VoxWheel"
-                } else {
-                    &nick
-                };
-                chat.label(name, 0., y, (alpha << 24) | 0x8bef64);
+                chat.label(name, 0., y, (alpha << 24) | color(name));
                 chat.label(text, chat.width(name), y, (alpha << 24) | 0xffffff);
             }
             if rows.is_empty() {
@@ -705,4 +727,28 @@ fn gestures() {
     assert_eq!(release(&mut last, 1.4, 0.1, true, true, Some(3)), None);
     assert_eq!(release(&mut last, 1.5, 0.08, true, false, None), None);
     assert_eq!(release(&mut last, 1.6, 0.1, true, false, Some(5)), Some(5));
+}
+
+unsafe fn play(names: &[String], i: usize, muted: bool) -> String {
+    let path = wide(&format!("sounds/{}.wav", i + 1));
+    let ok = muted
+        || PlaySoundW(
+            path.as_ptr(),
+            null_mut(),
+            SND_FILENAME | SND_ASYNC | SND_NODEFAULT,
+        ) != 0;
+    let text = if i == 0 && names[i] == "Смех" {
+        "Ха-ха-ха-ха!"
+    } else {
+        &names[i]
+    };
+    format!("{}  {}", if ok { "»" } else { "[нет звука]" }, text)
+}
+fn color(name: &str) -> u32 {
+    let h = name
+        .bytes()
+        .fold(0usize, |x, b| x.wrapping_mul(31).wrapping_add(b as usize));
+    [
+        0x8bef64, 0xd78aff, 0x68d8ff, 0xffbd66, 0xff8995, 0x8eeed4, 0xffde76, 0x93abff,
+    ][h % 8]
 }
